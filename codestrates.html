@@ -3947,7 +3947,8 @@ class EditorManager {
             link.rel = "stylesheet";
             link.href = url;
 
-            link.setAttribute("transient-element", "");
+            link.setAttribute("transient-element", ""); // legacy WPMv2
+            link.setAttribute("transient", ""); // Webstrates >=1.8.1
 
             document.head.append(link);
 
