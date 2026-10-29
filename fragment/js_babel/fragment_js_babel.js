@@ -38,10 +38,27 @@ class JavascriptBabelFragment extends Fragment {
         this.lastRaw = null;
     }
     
+    /**
+     * Whether require() must produce a fresh module instance on every call ("unique modules").
+     *
+     * Defaults to true, returning new modules every time. Adding the boolean "module" attribute
+     * to the code-fragment element opts this fragment into shared modules instead: require()
+     * reuses the cached module instance while its code is unchanged, and identical code maps
+     * to the same data: module URL so the browser module map can cache the evaluation.
+     * The attribute is presence-based like "auto"; module="false" is also honoured as an
+     * explicit opt-out back to unique modules.
+     *
+     * @example
+     * <code-fragment module data-type="text/javascript+babel" name="MyFragment">...</code-fragment>
+     * @returns {boolean} true if every require() must produce a fresh module instance
+     */
     isUniqueModules(){
-        return true;
-        return this.element.getAttribute("unique-modules");
+        if (!this.element.hasAttribute("module")) {
+            return true;
+        }
+        return this.element.getAttribute("module") === "false"; 
     }
+
 
     /**
      * Evaluates the JavaScript code inside this fragment and returns the export object
