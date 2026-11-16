@@ -3,9 +3,9 @@
     "dependencies": [
         "#fragment_core",
         "#EventSystem",
-        "webstrate-components-repos #MenuSystem"        
+        "webstrate-components-repos #MenuSystem"
     ],
     "license": "Apache 2.0",
     "assets": [],
-    "version": "0.1"
+    "version": "0.11"
 }
