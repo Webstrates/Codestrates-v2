@@ -2090,7 +2090,9 @@ class JavascriptBabelFragment extends Fragment {
      * With module (except module="false"), reuse the evaluated namespace.
      * forceReload replaces only this evaluation. forceReloadTree also refreshes
      * Babel imports, sharing each module once per traversal.
-     * @param {{forceReload?: boolean, forceReloadTree?: boolean}} options
+     * @param {Object} [options] Reload options.
+     * @param {boolean} [options.forceReload=false] Reevaluate this fragment.
+     * @param {boolean} [options.forceReloadTree=false] Also reload its Babel dependencies.
      * @returns {Promise<Object>}
      */
     async require(options = {}) {
