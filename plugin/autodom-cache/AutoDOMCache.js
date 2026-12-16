@@ -17,10 +17,28 @@ async function digest(msg) {
 }
 
 class AutoDOMCache {
-    static async get(fragment){
+    static get supportsVariants() {
+        return true;
+    }
+
+    static async path(type, source, variant) {
+        const hash = await digest(source);
+        const key = type + "." + hash + "." + source.length;
+        return variant == null ? key : key + ".variant." + encodeURIComponent(variant);
+    }
+
+    static async get(fragment, options = {}) {
+        try {
+            return await this.read(fragment, options);
+        } catch {
+            return null;
+        }
+    }
+
+    static async read(fragment, options) {
         if (AutoDOMCache.DEBUG) console.log("Requesting cache for", fragment);
         let type = fragment.type;
-        let currentContent = fragment.raw;
+        const currentContent = options.source ?? fragment.raw;
         
         // Hardcode special case known types supporting empty
         if (KNOWN_EMPTIES.includes(type)){
@@ -31,36 +49,31 @@ class AutoDOMCache {
         }
         
         // Otherwise look it up in the cache
-        let length = currentContent.length;
-        let hash = await digest(currentContent);
-        let fragmentPath = type+"."+hash+"."+length;      
+        const fragmentPath = await this.path(type, currentContent, options.variant);
         if (AutoDOMCache.DEBUG) console.log("Cache path is ", fragmentPath);
-        try {
-            let hitDataString = localStorage.getItem(META_PATH+fragmentPath);
-            if (!hitDataString) return null; // miss
-            let hitData = JSON.parse(hitDataString);
-            
-            if (hitData.compressed){
-                // TODO
-                throw new Error("AutoDOMCache compression not implemented yet");
-            } else {
-                if (AutoDOMCache.DEBUG) console.log("Cache hit for", fragment);
-                hitData.hits += 1;
-                hitData.lastHit = Date.now();
-                localStorage.setItem(META_PATH+fragmentPath, JSON.stringify(hitData));
-                return localStorage.getItem(DATA_PATH+fragmentPath);
-            }
-        } catch (ex){
-            console.log(ex);
-            return null; // This was still a miss
-        }
+        const meta = localStorage.getItem(META_PATH + fragmentPath);
+        if (!meta) return null;
+        const entry = JSON.parse(meta);
+        if (entry.compressed) return null;
+        entry.hits++;
+        entry.lastHit = Date.now();
+        localStorage.setItem(META_PATH + fragmentPath, JSON.stringify(entry));
+        return localStorage.getItem(DATA_PATH + fragmentPath);
     }
     
-    static async set(fragment, renderedContent){
+    static async set(fragment, renderedContent, options = {}) {
+        try {
+            await this.write(fragment, renderedContent, options);
+        } catch {
+            // Quota, storage access and hashing failures must not block rendering.
+        }
+    }
+
+    static async write(fragment, renderedContent, options) {
         if (AutoDOMCache.DEBUG) console.log("Storing cache entry for", fragment);
         
         let type = fragment.type;
-        let currentContent = fragment.raw;
+        const currentContent = options.source ?? fragment.raw;
         
         // Don't cache known types that support empty->empty
         if (KNOWN_EMPTIES.includes(type)){
@@ -70,9 +83,7 @@ class AutoDOMCache {
         }
         
         // Otherwise store it in the cache
-        let length = currentContent.length;
-        let hash = await digest(currentContent);
-        let fragmentPath = type+"."+hash+"."+length;
+        const fragmentPath = await this.path(type, currentContent, options.variant);
                
         localStorage.setItem(DATA_PATH+fragmentPath, renderedContent);
         localStorage.setItem(META_PATH+fragmentPath, JSON.stringify({
@@ -143,19 +154,28 @@ let defaultParams = {
     lastPurge: 1,
     purgeFrequency: 3600*24*2
 };
-let paramString = localStorage.getItem(PARAM_PATH);
 try {
+    const paramString = localStorage.getItem(PARAM_PATH);
     AutoDOMCache.parameters = JSON.parse(paramString);
     if (!(AutoDOMCache.parameters.maxEntries && AutoDOMCache.parameters.maxAge && AutoDOMCache.parameters.maxSize && AutoDOMCache.parameters.lastPurge && AutoDOMCache.parameters.purgeFrequency)) throw new Error("AutoDOMCache could not parse initialization params from localStorage, restoring defaults");
 } catch (ex) {
-    console.log(ex);
     AutoDOMCache.parameters = defaultParams;
-    localStorage.setItem(PARAM_PATH, JSON.stringify(defaultParams));
+    try {
+        localStorage.setItem(PARAM_PATH, JSON.stringify(defaultParams));
+    } catch {
+        // Keep the defaults in memory when storage is disabled.
+    }
 }
 
 // Schedule cleanups occasionally
 if (Date.now()-AutoDOMCache.parameters.lastPurge > AutoDOMCache.parameters.purgeFrequency){
-    setTimeout(AutoDOMCache.purge, 3000);
+    setTimeout(() => {
+        try {
+            AutoDOMCache.purge();
+        } catch {
+            // Storage can become unavailable between scheduling and cleanup.
+        }
+    }, 3000);
 }
 
 AutoDOMCache.DEBUG=false;

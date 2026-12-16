@@ -1954,7 +1954,7 @@ Fragment.registerFragmentType(JavascriptFragment);
     ],
     "license": "Apache 2.0",
     "assets": [],
-    "version": "1"
+    "version": "2"
 }
 
 </script>
@@ -1962,11 +1962,11 @@ Fragment.registerFragmentType(JavascriptFragment);
                 <script id="fragment_js_babel-script" type="disabled">
 /**
  *  JavascriptBabelFragment
- *  Write typescript code and execute it in Codestrates
- * 
+ *  Write JSX code and execute it in Codestrates
+ *
  *  Copyright 2024 Janus B. Kristensen, CAVI,
  *  Center for Advanced Visualization and Interaction, Aarhus University
- *    
+ *
  *  Licensed under the Apache License, Version 2.0 (the "License");
  *  you may not use this file except in compliance with the License.
  *  You may obtain a copy of the License at
@@ -1980,16 +1980,21 @@ Fragment.registerFragmentType(JavascriptFragment);
  *  limitations under the License.
 **/
 
-/* global webstrate, Fragment, wpm */
+/* global webstrate, Fragment, wpm, Babel, AutoDOMCache */
 
 wpm.onRemoved(() => {
+    JavascriptBabelFragment.importMapObserver?.disconnect();
     Fragment.unRegisterFragmentType(JavascriptBabelFragment);
 });
 
+function fragmentPerformanceNow() {
+    return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+}
+
 /**
- * A fragment containing Javascript code enchanced by Babel
+ * A fragment containing Javascript code enhanced by Babel.
  *
- * Supports auto - executes require() on load
+ * Supports auto - executes require() on load.
  * @extends Fragments.Fragment
  * @hideconstructor
  * @memberof Fragments
@@ -1997,127 +2002,345 @@ wpm.onRemoved(() => {
 class JavascriptBabelFragment extends Fragment {
     constructor(html) {
         super(html);
-        this.lastRaw = null;
+        this.shared = null;
+        this.evaluations = new Map();
+        this.lastRaw = this.raw;
+        this.lastUnique = this.isUniqueModules();
+        this.registerOnFragmentChangedHandler(() => this.checkSource());
+        this.registerOnFragmentUnloadedHandler(() => this.invalidateModule());
     }
-    
-    /**
-     * Whether require() must produce a fresh module instance on every call ("unique modules").
-     *
-     * Defaults to true, returning new modules every time. Adding the boolean "module" attribute
-     * to the code-fragment element opts this fragment into shared modules instead: require()
-     * reuses the cached module instance while its code is unchanged, and identical code maps
-     * to the same data: module URL so the browser module map can cache the evaluation.
-     * The attribute is presence-based like "auto"; module="false" is also honoured as an
-     * explicit opt-out back to unique modules.
-     *
-     * @example
-     * <code-fragment module data-type="text/javascript+babel" name="MyFragment">...</code-fragment>
-     * @returns {boolean} true if every require() must produce a fresh module instance
-     */
-    isUniqueModules(){
-        if (!this.element.hasAttribute("module")) {
-            return true;
+
+    // Sharing is local to this fragment. Fresh importers can use singletons.
+    isUniqueModules() {
+        return !this.element.hasAttribute("module") || this.element.getAttribute("module") === "false";
+    }
+
+    checkSource() {
+        const unique = this.isUniqueModules();
+        const raw = this.raw;
+        if (raw !== this.lastRaw || unique !== this.lastUnique) {
+            this.lastRaw = raw;
+            this.lastUnique = unique;
+            this.invalidateModule();
         }
-        return this.element.getAttribute("module") === "false"; 
     }
 
+    invalidateModule(visited = new Set()) {
+        if (visited.has(this)) return;
+        visited.add(this);
+        this.discard(this.shared);
+        JavascriptBabelFragment.metrics.invalidations++;
+        const parents = JavascriptBabelFragment.reverseDependencies.get(this);
+        if (parents) {
+            for (const parent of [...parents]) parent.invalidateModule(visited);
+        }
+    }
+
+    discard(record) {
+        if (!record || record !== this.shared) return;
+        this.shared = null;
+        this.currentModule = null;
+        for (const [dependency, remove] of record.dependencies) {
+            JavascriptBabelFragment.reverseDependencies.get(dependency).delete(this);
+            remove?.();
+        }
+        record.dependencies.clear();
+    }
+
+    // Fresh intermediates have no cache of their own. Attribute their imports
+    // to the nearest shared ancestor, including while it is still evaluating.
+    static track(owner, dependency) {
+        if (!owner || owner.fragment.shared !== owner || owner.dependencies.has(dependency)) return;
+        let parents = this.reverseDependencies.get(dependency);
+        if (!parents) {
+            parents = new Set();
+            this.reverseDependencies.set(dependency, parents);
+        }
+        parents.add(owner.fragment);
+        let remove;
+        if (!(dependency instanceof JavascriptBabelFragment)) {
+            const invalidate = () => owner.fragment.invalidateModule();
+            const change = dependency.registerOnFragmentChangedHandler?.(invalidate);
+            const unload = dependency.registerOnFragmentUnloadedHandler?.(invalidate);
+            remove = () => {
+                change?.delete();
+                unload?.delete();
+            };
+        }
+        owner.dependencies.set(dependency, remove);
+        this.metrics.dependencyEdges++;
+    }
+
+    // Called only by transformed static imports. import.meta.url identifies
+    // the evaluation without adding another binding to the user's module.
+    requireFragment(selector, url) {
+        const parent = this.evaluations.get(url);
+        if (!parent) throw new Error("Missing fragment evaluation context");
+        const dependency = Fragment.one(selector);
+        if (!dependency) throw new Error("Couldn't find fragment");
+        if (dependency instanceof JavascriptBabelFragment) dependency.checkSource();
+        if (JavascriptBabelFragment.invalidateDependents) {
+            JavascriptBabelFragment.track(parent.owner, dependency);
+        }
+        if (!(dependency instanceof JavascriptBabelFragment)) return dependency.require();
+        return dependency.load(parent, parent.tree);
+    }
 
     /**
-     * Evaluates the JavaScript code inside this fragment and returns the export object
-     * @example
-     * let exportedObject = Fragment.one("#myJSFragment").require();
+     * With module (except module="false"), reuse the evaluated namespace.
+     * forceReload replaces only this evaluation. forceReloadTree also refreshes
+     * Babel imports, sharing each module once per traversal.
+     * @param {{forceReload?: boolean, forceReloadTree?: boolean}} options
      * @returns {Promise<Object>}
      */
-    async require() {
-        let self = this;
-        
-        // Check if we already have a compiled version in memory and use that
-        if ((!this.isUniqueModules()) && this.currentModule && this.raw == this.lastRaw){
-            return this.currentModule;
+    async require(options = {}) {
+        JavascriptBabelFragment.observeImportMaps();
+        this.checkSource();
+        const tree = options?.forceReloadTree === true ? new Map() : null;
+        const force = tree !== null || options?.forceReload === true;
+        if (force) {
+            JavascriptBabelFragment.metrics.forceReloads++;
+            this.invalidateModule();
         }
-        
-        let processedCode = null;
-        if (typeof AutoDOMCache !== "undefined"){
-            processedCode = await AutoDOMCache.get(self);
-        }
-             
-        if (processedCode==null){
-            // Support for css-like imports from other fragments
-            function fragmentImports({types,template}){
-                return {
-                    visitor: {
-                        ImportDeclaration(path,state){
-                            if (path?.node?.source?.value?.startsWith("#")){
-                                let fragmentString = path.node.source.value.replaceAll("\"","\\\"");
-                                let specifierString = "throw new Error('Couldnt parse import specifier, try something simpler like import {Thing} from \"...\"')";
-                                if (path.node.specifiers.length===1 && path.node.specifiers[0].type==="ImportNamespaceSpecifier"){
-                                    specifierString = "var "+path.node.specifiers[0].local.name+" = await fragment.require();";
-                                    path.scope.removeBinding(path.node.specifiers[0].local.name); // Fix Babel not removing old bindings from scope
-                                } else if (path.node.specifiers.length===1 && path.node.specifiers[0].type==="ImportDefaultSpecifier"){
-                                    specifierString = "var "+path.node.specifiers[0].local.name+" = (await fragment.require()).default;";
-                                    path.scope.removeBinding(path.node.specifiers[0].local.name); // Fix Babel not removing old bindings from scope
-                                } else {
-                                    let specifiers = path.node.specifiers.map(specifier=>{
-                                        let assignment = "var "+specifier.local.name+"=wrapper."+specifier.imported.name;
-                                        path.scope.removeBinding(specifier.local.name); // Fix Babel not removing old bindings from scope
-                                        return assignment;
-                                    });
-                                    specifierString = "let wrapper = await fragment.require();"+specifiers.join(";");
-                                }
+        return this.load(null, tree);
+    }
 
-                                let replacementProgram = Babel.transform(`
-                                    {try {
-                                        let fragment = Fragment.one("`+fragmentString+`");
-                                        if (!fragment) throw new Error("Couldn't find fragment");
-                                        `+specifierString+`
-                                    } catch (ex){
-                                        throw new Error("Unable to import '`+path.node.source.value.replaceAll("\"","")+"' on line "+path.node.loc.start.line+`: "+ex);
-                                    }}
-                                `, {ast:true,code:false});
-                                path.replaceWith(replacementProgram.ast.program.body[0]);
-                            }
-                        }
-                    }
-                };
+    async load(parent, tree) {
+        const metrics = JavascriptBabelFragment.metrics;
+        metrics.requireCalls++;
+        const unique = this.isUniqueModules();
+        let record = unique ? null : tree ? tree.get(this) : this.shared;
+
+        // An ancestry check catches recursive fresh loads. Following pending
+        // awaits also catches cycles between independently started shared roots.
+        const path = parent ? parent.path : [];
+        const cycle = path.includes(this);
+        let waiting = record;
+        const chain = [];
+        while (waiting && waiting !== parent) {
+            chain.push(waiting.fragment);
+            waiting = waiting.waiting;
+        }
+        if (cycle || (parent && waiting === parent)) {
+            const fragments = cycle ? [...path, this] : [parent.fragment, ...chain, parent.fragment];
+            throw new Error("Circular fragment import: " + fragments.map(fragment =>
+                fragment.element.id ? "#" + fragment.element.id : fragment.uuid
+            ).join(" -> "));
+        }
+
+        if (record) {
+            if (record.done) metrics.moduleCacheHits++;
+            else metrics.inFlightJoins++;
+        } else {
+            record = {
+                fragment: this, tree, path: [...path, this], waiting: null,
+                dependencies: new Map(), done: false
+            };
+            record.owner = unique ? parent?.owner : record;
+            if (!unique) {
+                this.discard(this.shared);
+                this.shared = record;
+                tree?.set(this, record);
             }
-            
-            let compiled = Babel.transform(self.raw,{presets:["react"], ast:true, code:true, plugins:[fragmentImports]});
-            processedCode = compiled.code;
-            
-            // Store in cache for later too
-            if (processedCode && typeof AutoDOMCache !== "undefined"){
-                 await AutoDOMCache.set(self, processedCode);
-            }            
+            record.promise = this.evaluate(record, this.raw);
+        }
+        if (parent) parent.waiting = record;
+        try {
+            return await record.promise;
+        } finally {
+            if (parent) parent.waiting = null;
+        }
+    }
+
+    async evaluate(record, raw) {
+        let url;
+        try {
+            const processedCode = await JavascriptBabelFragment.compile(this, raw);
+            const selector = 'code-fragment[transient-fragment-uuid="' + this.uuid + '"]';
+            const prefix = "let fragmentSelfReference = Fragment.one(" + JSON.stringify(selector) + ");";
+            const marker = "\n/*codestrates-module:" + (++JavascriptBabelFragment.sequence) + "*/";
+            url = "data:text/javascript," + encodeURIComponent(prefix + processedCode + marker);
+            this.evaluations.set(url, record);
+            const start = fragmentPerformanceNow();
+            JavascriptBabelFragment.metrics.moduleEvaluations++;
+            try {
+                const output = await import(url);
+                if (this.shared === record && this.raw === raw) this.currentModule = output;
+                return output;
+            } finally {
+                JavascriptBabelFragment.metrics.dynamicImportTime += fragmentPerformanceNow() - start;
+            }
+        } catch (error) {
+            this.discard(record);
+            throw error;
+        } finally {
+            if (url) this.evaluations.delete(url);
+            record.done = true;
+            record.path = null;
+            record.tree = null;
+        }
+    }
+
+    static async compile(fragment, raw) {
+        const pipeline = JavascriptBabelFragment.pipelineSignature();
+        const compilationKey = pipeline + "\u0000" + raw;
+        if (JavascriptBabelFragment.pendingCompilations.has(compilationKey)) {
+            JavascriptBabelFragment.metrics.compilationJoins += 1;
+            return JavascriptBabelFragment.pendingCompilations.get(compilationKey);
         }
 
-        if (processedCode==null){
-            throw new Error("Code is null?");
-        }
+        const compilation = (async () => {
+            let processedCode = null;
+            const cache = typeof AutoDOMCache !== "undefined" && AutoDOMCache.supportsVariants ? AutoDOMCache : null;
+            if (cache) {
+                try {
+                    processedCode = await cache.get(fragment, {variant: pipeline, source: raw});
+                    if (processedCode != null) JavascriptBabelFragment.metrics.transformCacheHits++;
+                } catch {
+                    // Storage is optional, including in restricted frames.
+                }
+            }
 
-        processedCode = "let fragmentSelfReference = Fragment.one('code-fragment[transient-fragment-uuid=\""+this.uuid+"\"');"+processedCode;       
-        if (this.isUniqueModules()){
-            processedCode += "/*"+Math.random()+"*/";
+            if (processedCode == null) {
+                const start = fragmentPerformanceNow();
+                const compiled = Babel.transform(raw, {
+                    presets: ["react"],
+                    ast: false,
+                    code: true,
+                    plugins: [JavascriptBabelFragment.fragmentImportsPlugin]
+                });
+                JavascriptBabelFragment.metrics.babelTransforms += 1;
+                JavascriptBabelFragment.metrics.babelTime += fragmentPerformanceNow() - start;
+                processedCode = compiled.code;
+
+                if (cache) {
+                    // Persistence is best-effort and should not delay execution.
+                    cache.set(fragment, processedCode, {variant: pipeline, source: raw}).catch(() => {});
+                }
+            }
+            return processedCode;
+        })();
+
+        JavascriptBabelFragment.pendingCompilations.set(compilationKey, compilation);
+        try {
+            return await compilation;
+        } finally {
+            if (JavascriptBabelFragment.pendingCompilations.get(compilationKey) === compilation) {
+                JavascriptBabelFragment.pendingCompilations.delete(compilationKey);
+            }
         }
-        
-        
-        let output = await import(`data:text/javascript,${encodeURIComponent(processedCode)}`);
-        this.currentModule = output;
-        this.lastRaw = this.raw;
-        return output;
+    }
+
+    static pipelineSignature() {
+        return "js-babel:v3|babel:" + (Babel.version || "unknown") + "|preset:react|fragment-imports:v3";
+    }
+
+    static fragmentImportsPlugin({types}) {
+        return {
+            visitor: {
+                ImportDeclaration(path) {
+                    const selector = path.node.source?.value;
+                    if (!selector?.startsWith("#")) return;
+
+                    const requireCall = types.callExpression(
+                        types.memberExpression(types.identifier("fragmentSelfReference"), types.identifier("requireFragment")),
+                        [types.stringLiteral(selector), types.memberExpression(
+                            types.metaProperty(types.identifier("import"), types.identifier("meta")),
+                            types.identifier("url")
+                        )]
+                    );
+                    const awaitedModule = types.awaitExpression(requireCall);
+                    const statements = [];
+
+                    if (path.node.specifiers.length === 0) {
+                        statements.push(types.expressionStatement(awaitedModule));
+                    } else {
+                        const wrapper = path.scope.generateUidIdentifier("fragmentModule");
+                        statements.push(types.variableDeclaration("const", [types.variableDeclarator(wrapper, awaitedModule)]));
+
+                        path.node.specifiers.forEach((specifier) => {
+                            let value;
+                            if (types.isImportNamespaceSpecifier(specifier)) {
+                                value = types.cloneNode(wrapper);
+                            } else if (types.isImportDefaultSpecifier(specifier)) {
+                                value = types.memberExpression(types.cloneNode(wrapper), types.identifier("default"));
+                            } else {
+                                const importedName = specifier.imported.name === undefined ? specifier.imported.value : specifier.imported.name;
+                                value = types.memberExpression(types.cloneNode(wrapper), types.stringLiteral(importedName), true);
+                            }
+                            path.scope.removeBinding(specifier.local.name);
+                            statements.push(types.variableDeclaration("var", [
+                                types.variableDeclarator(types.identifier(specifier.local.name), value)
+                            ]));
+                        });
+                    }
+
+                    const error = path.scope.generateUidIdentifier("fragmentImportError");
+                    const line = path.node.loc?.start?.line || "unknown";
+                    const message = "Unable to import '" + selector + "' on line " + line + ": ";
+                    const replacement = types.blockStatement([
+                        types.tryStatement(
+                            types.blockStatement(statements),
+                            types.catchClause(error, types.blockStatement([
+                                types.throwStatement(types.newExpression(types.identifier("Error"), [
+                                    types.binaryExpression("+", types.stringLiteral(message), types.cloneNode(error))
+                                ]))
+                            ]))
+                        )
+                    ]);
+                    path.replaceWith(replacement);
+                }
+            }
+        };
+    }
+
+    static observeImportMaps() {
+        if (JavascriptBabelFragment.importMapObserver || typeof MutationObserver === "undefined") return;
+
+        const containsImportMap = (node) => {
+            if (!node) return false;
+            if (node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+            return node?.matches?.('script[type="importmap"]') || Boolean(node?.querySelector?.('script[type="importmap"]'));
+        };
+
+        JavascriptBabelFragment.importMapObserver = new MutationObserver((mutations) => {
+            const changed = mutations.some((mutation) => {
+                if (mutation.type === "attributes" && mutation.target?.tagName === "SCRIPT") {
+                    return mutation.oldValue === "importmap" || mutation.target.getAttribute("type") === "importmap";
+                }
+                const target = mutation.target;
+                if (target.nodeType === Node.TEXT_NODE) return containsImportMap(target);
+                if (target.matches?.('script[type="importmap"]')) return true;
+                return Array.from(mutation.addedNodes || []).some(containsImportMap) ||
+                    Array.from(mutation.removedNodes || []).some(containsImportMap);
+            });
+            if (!changed || JavascriptBabelFragment.importMapReloadRequired) return;
+
+            JavascriptBabelFragment.importMapReloadRequired = true;
+            JavascriptBabelFragment.metrics.importMapChanges += 1;
+            console.warn("The import map changed after js_babel execution began. Reload the page before requiring fragments again.");
+            window.dispatchEvent(new CustomEvent("codestrates-importmap-reload-required"));
+        });
+        JavascriptBabelFragment.importMapObserver.observe(document, {
+            attributes: true,
+            attributeFilter: ["type"],
+            attributeOldValue: true,
+            characterData: true,
+            childList: true,
+            subtree: true
+        });
     }
 
     onFragmentsLoaded() {
-        if(this.auto && !Fragment.disableAutorun) {
-            this.require({
-                autoRun: true
-            });
+        if (this.auto && !Fragment.disableAutorun) {
+            this.require({autoRun: true});
         }
     }
 
     supportsAuto() {
         return true;
     }
-    
+
     supportsRun() {
         return true;
     }
@@ -2125,8 +2348,31 @@ class JavascriptBabelFragment extends Fragment {
     static type() {
         return "text/javascript+babel";
     }
-}; window.JavascriptBabelFragment = JavascriptBabelFragment;
+}
 
+JavascriptBabelFragment.invalidateDependents = false;
+JavascriptBabelFragment.sequence = 0;
+JavascriptBabelFragment.pendingCompilations = new Map();
+JavascriptBabelFragment.reverseDependencies = new WeakMap();
+JavascriptBabelFragment.importMapObserver = null;
+JavascriptBabelFragment.importMapReloadRequired = false;
+JavascriptBabelFragment.metrics = {
+    requireCalls: 0,
+    moduleCacheHits: 0,
+    inFlightJoins: 0,
+    moduleEvaluations: 0,
+    forceReloads: 0,
+    invalidations: 0,
+    dependencyEdges: 0,
+    compilationJoins: 0,
+    transformCacheHits: 0,
+    babelTransforms: 0,
+    importMapChanges: 0,
+    babelTime: 0,
+    dynamicImportTime: 0
+};
+
+window.JavascriptBabelFragment = JavascriptBabelFragment;
 Fragment.registerFragmentType(JavascriptBabelFragment);
 
 </script>
@@ -5590,7 +5836,7 @@ window.codestrates = codestrates;
     ],
     "license": "Apache 2.0",
     "assets": [],
-    "version": "0.1"
+    "version": "0.2"
 }
 
 </script>
@@ -5615,10 +5861,28 @@ async function digest(msg) {
 }
 
 class AutoDOMCache {
-    static async get(fragment){
+    static get supportsVariants() {
+        return true;
+    }
+
+    static async path(type, source, variant) {
+        const hash = await digest(source);
+        const key = type + "." + hash + "." + source.length;
+        return variant == null ? key : key + ".variant." + encodeURIComponent(variant);
+    }
+
+    static async get(fragment, options = {}) {
+        try {
+            return await this.read(fragment, options);
+        } catch {
+            return null;
+        }
+    }
+
+    static async read(fragment, options) {
         if (AutoDOMCache.DEBUG) console.log("Requesting cache for", fragment);
         let type = fragment.type;
-        let currentContent = fragment.raw;
+        const currentContent = options.source ?? fragment.raw;
         
         // Hardcode special case known types supporting empty
         if (KNOWN_EMPTIES.includes(type)){
@@ -5629,36 +5893,31 @@ class AutoDOMCache {
         }
         
         // Otherwise look it up in the cache
-        let length = currentContent.length;
-        let hash = await digest(currentContent);
-        let fragmentPath = type+"."+hash+"."+length;      
+        const fragmentPath = await this.path(type, currentContent, options.variant);
         if (AutoDOMCache.DEBUG) console.log("Cache path is ", fragmentPath);
-        try {
-            let hitDataString = localStorage.getItem(META_PATH+fragmentPath);
-            if (!hitDataString) return null; // miss
-            let hitData = JSON.parse(hitDataString);
-            
-            if (hitData.compressed){
-                // TODO
-                throw new Error("AutoDOMCache compression not implemented yet");
-            } else {
-                if (AutoDOMCache.DEBUG) console.log("Cache hit for", fragment);
-                hitData.hits += 1;
-                hitData.lastHit = Date.now();
-                localStorage.setItem(META_PATH+fragmentPath, JSON.stringify(hitData));
-                return localStorage.getItem(DATA_PATH+fragmentPath);
-            }
-        } catch (ex){
-            console.log(ex);
-            return null; // This was still a miss
-        }
+        const meta = localStorage.getItem(META_PATH + fragmentPath);
+        if (!meta) return null;
+        const entry = JSON.parse(meta);
+        if (entry.compressed) return null;
+        entry.hits++;
+        entry.lastHit = Date.now();
+        localStorage.setItem(META_PATH + fragmentPath, JSON.stringify(entry));
+        return localStorage.getItem(DATA_PATH + fragmentPath);
     }
     
-    static async set(fragment, renderedContent){
+    static async set(fragment, renderedContent, options = {}) {
+        try {
+            await this.write(fragment, renderedContent, options);
+        } catch {
+            // Quota, storage access and hashing failures must not block rendering.
+        }
+    }
+
+    static async write(fragment, renderedContent, options) {
         if (AutoDOMCache.DEBUG) console.log("Storing cache entry for", fragment);
         
         let type = fragment.type;
-        let currentContent = fragment.raw;
+        const currentContent = options.source ?? fragment.raw;
         
         // Don't cache known types that support empty->empty
         if (KNOWN_EMPTIES.includes(type)){
@@ -5668,9 +5927,7 @@ class AutoDOMCache {
         }
         
         // Otherwise store it in the cache
-        let length = currentContent.length;
-        let hash = await digest(currentContent);
-        let fragmentPath = type+"."+hash+"."+length;
+        const fragmentPath = await this.path(type, currentContent, options.variant);
                
         localStorage.setItem(DATA_PATH+fragmentPath, renderedContent);
         localStorage.setItem(META_PATH+fragmentPath, JSON.stringify({
@@ -5741,19 +5998,28 @@ let defaultParams = {
     lastPurge: 1,
     purgeFrequency: 3600*24*2
 };
-let paramString = localStorage.getItem(PARAM_PATH);
 try {
+    const paramString = localStorage.getItem(PARAM_PATH);
     AutoDOMCache.parameters = JSON.parse(paramString);
     if (!(AutoDOMCache.parameters.maxEntries && AutoDOMCache.parameters.maxAge && AutoDOMCache.parameters.maxSize && AutoDOMCache.parameters.lastPurge && AutoDOMCache.parameters.purgeFrequency)) throw new Error("AutoDOMCache could not parse initialization params from localStorage, restoring defaults");
 } catch (ex) {
-    console.log(ex);
     AutoDOMCache.parameters = defaultParams;
-    localStorage.setItem(PARAM_PATH, JSON.stringify(defaultParams));
+    try {
+        localStorage.setItem(PARAM_PATH, JSON.stringify(defaultParams));
+    } catch {
+        // Keep the defaults in memory when storage is disabled.
+    }
 }
 
 // Schedule cleanups occasionally
 if (Date.now()-AutoDOMCache.parameters.lastPurge > AutoDOMCache.parameters.purgeFrequency){
-    setTimeout(AutoDOMCache.purge, 3000);
+    setTimeout(() => {
+        try {
+            AutoDOMCache.purge();
+        } catch {
+            // Storage can become unavailable between scheduling and cleanup.
+        }
+    }, 3000);
 }
 
 AutoDOMCache.DEBUG=false;
